@@ -1,17 +1,107 @@
+import { fetchRobots } from "./robots";
+
 const MAX_SITEMAP_BYTES = 8 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 const MAX_URLS_PER_SITE = 5000;
 const MAX_DEPTH = 3;
+const MAX_SUB_SITEMAPS = 40;
+const FETCH_TIMEOUT_MS = 15_000;
+const DETECT_TIMEOUT_MS = 10_000;
+
 const COMMON_PATHS = [
   "/sitemap.xml",
   "/sitemap_index.xml",
   "/sitemap-index.xml",
+  "/wp-sitemap.xml",
   "/sitemap.xml.gz",
+  "/sitemap_0.xml",
+  "/sitemap-0.xml",
+  "/sitemaps/sitemap.xml",
 ];
 
 export interface SitemapParseResult {
   urls: string[];
   nestedSitemaps: string[];
   isIndex: boolean;
+}
+
+function isGzipBytes(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 2) return false;
+  const head = new Uint8Array(buf, 0, 2);
+  return head[0] === 0x1f && head[1] === 0x8b;
+}
+
+async function decodeSitemapBuffer(buf: ArrayBuffer): Promise<string> {
+  if (!isGzipBytes(buf)) {
+    return new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(buf);
+  }
+  const stream = new Response(buf).body!.pipeThrough(new DecompressionStream("gzip"));
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+      if (total > MAX_DECOMPRESSED_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        throw new Error("decompressed sitemap too large");
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(merged);
+}
+
+async function probeCandidates(
+  candidates: string[],
+  userAgent: string,
+  seen: Set<string>,
+): Promise<string | null> {
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    try {
+      const res = await fetch(candidate, {
+        method: "GET",
+        headers: {
+          "User-Agent": userAgent,
+          Accept: "application/xml,text/xml,application/gzip,*/*",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(DETECT_TIMEOUT_MS),
+      });
+      if (!res.ok) continue;
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0 || buf.byteLength > MAX_SITEMAP_BYTES) continue;
+      const text = await decodeSitemapBuffer(buf);
+      if (
+        text.includes("<urlset") ||
+        text.includes("<sitemapindex") ||
+        text.includes("<url>") ||
+        (ct.includes("xml") && text.includes("<loc"))
+      ) {
+        return res.url || candidate;
+      }
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
 }
 
 export async function detectSitemapUrl(
@@ -30,41 +120,27 @@ export async function detectSitemapUrl(
   }
 
   const origin = `https://${domain}`;
-  const candidates = [
+  const seen = new Set<string>();
+  const primaryCandidates = [
     ...robotsSitemaps,
     ...COMMON_PATHS.map((p) => new URL(p, origin).toString()),
   ];
-  const seen = new Set<string>();
 
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    try {
-      const res = await fetch(candidate, {
-        method: "GET",
-        headers: {
-          "User-Agent": userAgent,
-          Accept: "application/xml,text/xml,*/*",
-        },
-        redirect: "follow",
-      });
-      if (!res.ok) continue;
-      const ct = (res.headers.get("content-type") || "").toLowerCase();
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength === 0 || buf.byteLength > MAX_SITEMAP_BYTES) continue;
-      const text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
-      if (
-        text.includes("<urlset") ||
-        text.includes("<sitemapindex") ||
-        text.includes("<url>") ||
-        ct.includes("xml")
-      ) {
-        return candidate;
-      }
-    } catch {
-      /* try next */
-    }
+  const found = await probeCandidates(primaryCandidates, userAgent, seen);
+  if (found) return found;
+
+  // Fallback to www.<domain> when apex domain has no sitemap or blocks root requests
+  if (!domain.startsWith("www.")) {
+    const wwwOrigin = `https://www.${domain}`;
+    const wwwRobots = await fetchRobots(wwwOrigin, userAgent);
+    const wwwCandidates = [
+      ...wwwRobots.sitemaps,
+      ...COMMON_PATHS.slice(0, 5).map((p) => new URL(p, wwwOrigin).toString()),
+    ];
+    const wwwFound = await probeCandidates(wwwCandidates, userAgent, seen);
+    if (wwwFound) return wwwFound;
   }
+
   return null;
 }
 
@@ -73,7 +149,7 @@ export function parseSitemapXml(xml: string, baseUrl: string): SitemapParseResul
   const nestedSitemaps: string[] = [];
   const isIndex = /<sitemapindex[\s>]/i.test(xml);
 
-  const locRe = /<loc[^>]*>\s*([^<\s]+)\s*<\/loc>/gi;
+  const locRe = /<loc[^>]*>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)\s*(?:\]\]>)?\s*<\/loc>/gi;
   let m: RegExpExecArray | null;
   const locs: string[] = [];
   while ((m = locRe.exec(xml))) {
@@ -126,16 +202,17 @@ function decodeXml(s: string): string {
 export async function collectSitemapUrls(
   rootSitemap: string,
   userAgent: string,
-  opts?: { maxUrls?: number; maxDepth?: number },
+  opts?: { maxUrls?: number; maxDepth?: number; maxSubSitemaps?: number },
 ): Promise<{ urls: Array<{ url: string; source: string }>; error?: string }> {
   const maxUrls = opts?.maxUrls ?? MAX_URLS_PER_SITE;
   const maxDepth = opts?.maxDepth ?? MAX_DEPTH;
+  const maxSubSitemaps = opts?.maxSubSitemaps ?? MAX_SUB_SITEMAPS;
   const collected: Array<{ url: string; source: string }> = [];
   const seenSitemap = new Set<string>();
   const seenUrl = new Set<string>();
   const queue: Array<{ url: string; depth: number }> = [{ url: rootSitemap, depth: 0 }];
 
-  while (queue.length > 0 && collected.length < maxUrls) {
+  while (queue.length > 0 && collected.length < maxUrls && seenSitemap.size < maxSubSitemaps) {
     const item = queue.shift()!;
     if (seenSitemap.has(item.url) || item.depth > maxDepth) continue;
     seenSitemap.add(item.url);
@@ -145,9 +222,10 @@ export async function collectSitemapUrls(
       const res = await fetch(item.url, {
         headers: {
           "User-Agent": userAgent,
-          Accept: "application/xml,text/xml,*/*",
+          Accept: "application/xml,text/xml,application/gzip,*/*",
         },
         redirect: "follow",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!res.ok) {
         if (item.depth === 0) return { urls: [], error: `sitemap HTTP ${res.status}` };
@@ -158,13 +236,7 @@ export async function collectSitemapUrls(
         if (item.depth === 0) return { urls: [], error: "sitemap too large" };
         continue;
       }
-      // Skip gzip binary for v1 simplicity unless content looks like xml
-      const head = new Uint8Array(buf.slice(0, 2));
-      if (head[0] === 0x1f && head[1] === 0x8b) {
-        if (item.depth === 0) return { urls: [], error: "gzip sitemap not supported in v1" };
-        continue;
-      }
-      xml = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      xml = await decodeSitemapBuffer(buf);
     } catch (e) {
       if (item.depth === 0) {
         return { urls: [], error: e instanceof Error ? e.message : String(e) };

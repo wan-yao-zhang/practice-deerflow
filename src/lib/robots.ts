@@ -20,6 +20,7 @@ export async function fetchRobots(
     const res = await fetch(new URL("/robots.txt", origin).toString(), {
       headers: { "User-Agent": userAgent, Accept: "text/plain,*/*" },
       redirect: "follow",
+      signal: AbortSignal.timeout(8_000),
       cf: { cacheTtl: 3600, cacheEverything: true },
     } as RequestInit);
     if (!res.ok) return { ...DEFAULT };

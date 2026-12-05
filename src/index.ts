@@ -83,6 +83,7 @@ app.get("/", async (c) => {
   const db = c.env.DB;
   const range = c.req.query("range") || "7d";
   const siteId = c.req.query("site") || "";
+  const ref = normalizeReference(c.req.query("ref") || "") || "";
   const type = c.req.query("type") || "";
   const q = (c.req.query("q") || "").trim();
 
@@ -100,6 +101,10 @@ app.get("/", async (c) => {
     JOIN sites s ON s.id = d.site_id
     WHERE d.first_seen_at >= ?
   `;
+  if (ref) {
+    sql += ` AND s.reference_domain = ?`;
+    params.push(ref);
+  }
   if (siteId) {
     sql += ` AND d.site_id = ?`;
     params.push(Number(siteId));
@@ -126,6 +131,13 @@ app.get("/", async (c) => {
   const sites = await db
     .prepare(`SELECT id, domain FROM sites ORDER BY domain ASC`)
     .all<{ id: number; domain: string }>();
+
+  const refDomainsRes = await db
+    .prepare(
+      `SELECT DISTINCT reference_domain FROM sites WHERE reference_domain IS NOT NULL AND reference_domain != '' ORDER BY reference_domain ASC`,
+    )
+    .all<{ reference_domain: string }>();
+  const refDomains = (refDomainsRes.results || []).map((r) => r.reference_domain);
 
   const ids = (discoveries.results || []).map((d) => d.id);
   const kwMap = new Map<number, string[]>();
@@ -175,6 +187,17 @@ app.get("/", async (c) => {
             <option value="all"${range === "all" ? " selected" : ""}>全部</option>
           </select>
         </label>
+        <label>参考网站
+          <select name="ref">
+            <option value="">全部参考网站</option>
+            ${refDomains
+              .map(
+                (r) =>
+                  `<option value="${escapeHtml(r)}"${r === ref ? " selected" : ""}>${escapeHtml(r)}</option>`,
+              )
+              .join("")}
+          </select>
+        </label>
         <label>站点
           <select name="site">
             <option value="">全部站点</option>
@@ -218,9 +241,42 @@ app.get("/", async (c) => {
 /* -------------------- Sites library -------------------- */
 app.get("/sites", async (c) => {
   const db = c.env.DB;
+  const ref = normalizeReference(c.req.query("ref") || "") || "";
+  const statusFilter = (c.req.query("status") || "").trim();
+  const q = (c.req.query("q") || "").trim().toLowerCase();
+
+  const whereParts: string[] = [];
+  const params: unknown[] = [];
+  if (ref) {
+    whereParts.push(`reference_domain = ?`);
+    params.push(ref);
+  }
+  if (["ok", "pending", "no-sitemap", "fail"].includes(statusFilter)) {
+    whereParts.push(`status = ?`);
+    params.push(statusFilter);
+  }
+  if (q) {
+    whereParts.push(`domain LIKE ?`);
+    params.push(`%${q}%`);
+  }
+
+  const whereSql = whereParts.length ? `WHERE ${whereParts.join(" AND ")}` : "";
   const sites = await db
-    .prepare(`SELECT * FROM sites ORDER BY created_at DESC`)
+    .prepare(`SELECT * FROM sites ${whereSql} ORDER BY created_at DESC`)
+    .bind(...params)
     .all<SiteRow>();
+
+  const totalCountRow = await db
+    .prepare(`SELECT COUNT(*) as n FROM sites`)
+    .first<{ n: number }>();
+  const totalCount = totalCountRow?.n ?? 0;
+
+  const refDomainsRes = await db
+    .prepare(
+      `SELECT reference_domain, COUNT(*) as cnt FROM sites WHERE reference_domain IS NOT NULL AND reference_domain != '' GROUP BY reference_domain ORDER BY cnt DESC, reference_domain ASC`,
+    )
+    .all<{ reference_domain: string; cnt: number }>();
+  const refDomains = refDomainsRes.results || [];
 
   const tagRows = await db.prepare(`SELECT site_id, tag FROM site_tags`).all<{
     site_id: number;
@@ -233,9 +289,10 @@ app.get("/sites", async (c) => {
     tagsBySite.set(r.site_id, arr);
   }
 
+  const filteredList = sites.results || [];
   const table =
-    (sites.results || []).length === 0
-      ? `<div class="empty">还没有站点，请在下方添加。</div>`
+    filteredList.length === 0
+      ? `<div class="empty">${totalCount === 0 ? "还没有站点，请在上方添加。" : "当前筛选条件下暂无站点。"}</div>`
       : `<table>
         <thead>
           <tr>
@@ -243,7 +300,7 @@ app.get("/sites", async (c) => {
           </tr>
         </thead>
         <tbody>
-          ${(sites.results || [])
+          ${filteredList
             .map((s) => {
               const tags = tagsBySite.get(s.id) || [];
               return `<tr>
@@ -277,31 +334,85 @@ app.get("/sites", async (c) => {
       </table>`;
 
   const body = `
-    <div class="card">
-      <h2>添加站点</h2>
-      <form class="stack" method="post" action="/sites">
-        <label>域名（必填）
-          <input type="text" name="domain" required placeholder="example.com" />
-        </label>
-        <label>Sitemap URL（可选，留空则自动检测）
-          <input type="url" name="sitemap_url" placeholder="https://example.com/sitemap.xml" />
-        </label>
-        <div>
-          <div class="muted" style="font-size:12px;margin-bottom:6px">类型标签（可多选）</div>
-          <div class="checks">
-            ${ALL_TAGS.map(
-              (t) =>
-                `<label><input type="checkbox" name="tag_${t}" /> ${TAG_LABELS[t]}</label>`,
-            ).join("")}
+    <div class="grid grid-2">
+      <div class="card">
+        <h2>添加单个站点</h2>
+        <form class="stack" method="post" action="/sites">
+          <label>域名（必填）
+            <input type="text" name="domain" required placeholder="example.com" />
+          </label>
+          <label>对标 / 参考网站（可选）
+            <input type="text" name="reference_domain" placeholder="furniastage.com" />
+          </label>
+          <label>Sitemap URL（可选，留空则自动检测）
+            <input type="url" name="sitemap_url" placeholder="https://example.com/sitemap.xml" />
+          </label>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:6px">类型标签（可多选）</div>
+            <div class="checks">
+              ${ALL_TAGS.map(
+                (t) =>
+                  `<label><input type="checkbox" name="tag_${t}" /> ${TAG_LABELS[t]}</label>`,
+              ).join("")}
+            </div>
           </div>
-        </div>
-        <div class="actions">
-          <button type="submit">添加并检测 Sitemap</button>
-        </div>
-      </form>
+          <div class="actions">
+            <button type="submit">添加并检测 Sitemap</button>
+          </div>
+        </form>
+      </div>
+      <div class="card">
+        <h2>批量导入站点</h2>
+        <form class="stack" method="post" action="/sites/batch">
+          <label>域名列表（每行一个，或逗号/空格分隔，支持直接粘贴完整 URL）
+            <textarea name="domains" rows="5" required placeholder="example1.com&#10;example2.com&#10;https://example3.com/blog" style="width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:13px"></textarea>
+          </label>
+          <label>统一对标 / 参考网站（可选）
+            <input type="text" name="reference_domain" placeholder="furniastage.com" />
+          </label>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:6px">统一类型标签（可多选）</div>
+            <div class="checks">
+              ${ALL_TAGS.map(
+                (t) =>
+                  `<label><input type="checkbox" name="tag_${t}" /> ${TAG_LABELS[t]}</label>`,
+              ).join("")}
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit">批量入库（自动排队建基线）</button>
+          </div>
+        </form>
+      </div>
     </div>
     <div class="card">
-      <h2>站点库 <span class="muted">(${(sites.results || []).length})</span></h2>
+      <h2>站点库 <span class="muted">(${filteredList.length}${filteredList.length !== totalCount ? ` / ${totalCount}` : ""})</span></h2>
+      <form class="filters" method="get" action="/sites" style="margin-bottom:14px">
+        <label>参考网站
+          <select name="ref">
+            <option value="">全部参考网站 (${totalCount})</option>
+            ${refDomains
+              .map(
+                (r) =>
+                  `<option value="${escapeHtml(r.reference_domain)}"${r.reference_domain === ref ? " selected" : ""}>${escapeHtml(r.reference_domain)} (${r.cnt})</option>`,
+              )
+              .join("")}
+          </select>
+        </label>
+        <label>状态
+          <select name="status">
+            <option value="">全部状态</option>
+            <option value="ok"${statusFilter === "ok" ? " selected" : ""}>正常</option>
+            <option value="pending"${statusFilter === "pending" ? " selected" : ""}>待扫描</option>
+            <option value="no-sitemap"${statusFilter === "no-sitemap" ? " selected" : ""}>无Sitemap</option>
+            <option value="fail"${statusFilter === "fail" ? " selected" : ""}>失败</option>
+          </select>
+        </label>
+        <label>域名
+          <input type="text" name="q" value="${escapeHtml(q)}" placeholder="搜索域名" />
+        </label>
+        <button type="submit">筛选</button>
+      </form>
       ${table}
     </div>`;
 
@@ -315,6 +426,12 @@ app.post("/sites", async (c) => {
   const form = await c.req.formData();
   const domain = normalizeDomain(String(form.get("domain") || ""));
   if (!domain) return c.redirect("/sites?flash=" + encodeURIComponent("域名无效"));
+
+  const refInput = String(form.get("reference_domain") || "").trim();
+  const referenceDomain = normalizeReference(refInput);
+  if (refInput && !referenceDomain) {
+    return c.redirect("/sites?flash=" + encodeURIComponent("参考网站域名无效"));
+  }
 
   let sitemapUrl = String(form.get("sitemap_url") || "").trim() || null;
   const tags = parseTags(form);
@@ -331,10 +448,10 @@ app.post("/sites", async (c) => {
   try {
     const inserted = await db
       .prepare(
-        `INSERT INTO sites (domain, sitemap_url, status) VALUES (?, ?, ?)
+        `INSERT INTO sites (domain, sitemap_url, reference_domain, status) VALUES (?, ?, ?, ?)
          RETURNING id`,
       )
-      .bind(domain, sitemapUrl, sitemapUrl ? "pending" : "no-sitemap")
+      .bind(domain, sitemapUrl, referenceDomain, sitemapUrl ? "pending" : "no-sitemap")
       .first<{ id: number }>();
     if (inserted?.id) await setSiteTags(db, inserted.id, tags);
     const msg = sitemapUrl
@@ -349,6 +466,92 @@ app.post("/sites", async (c) => {
         : String(e);
     return c.redirect("/sites?flash=" + encodeURIComponent(msg));
   }
+});
+
+app.post("/sites/batch", async (c) => {
+  const db = c.env.DB;
+  const form = await c.req.formData();
+  const raw = String(form.get("domains") || "");
+  const refInput = String(form.get("reference_domain") || "").trim();
+  const referenceDomain = normalizeReference(refInput);
+  if (refInput && !referenceDomain) {
+    return c.redirect("/sites?flash=" + encodeURIComponent("参考网站域名无效"));
+  }
+  const tags = parseTags(form);
+
+  const tokens = raw
+    .split(/[\r\n,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const validDomains: string[] = [];
+  const seen = new Set<string>();
+  let invalidCount = 0;
+  for (const token of tokens) {
+    const d = normalizeDomain(token);
+    if (!d || !d.includes(".")) {
+      invalidCount++;
+      continue;
+    }
+    if (!seen.has(d)) {
+      seen.add(d);
+      validDomains.push(d);
+    }
+  }
+
+  if (validDomains.length === 0) {
+    return c.redirect("/sites?flash=" + encodeURIComponent("未解析到有效域名"));
+  }
+
+  // Chunked upsert via D1 batch
+  const CHUNK = 50;
+  for (let i = 0; i < validDomains.length; i += CHUNK) {
+    const slice = validDomains.slice(i, i + CHUNK);
+    await db.batch(
+      slice.map((d) =>
+        db
+          .prepare(
+            `INSERT INTO sites (domain, reference_domain, status, enabled)
+             VALUES (?, ?, 'pending', 1)
+             ON CONFLICT(domain) DO UPDATE SET
+               reference_domain = COALESCE(excluded.reference_domain, sites.reference_domain),
+               enabled = 1,
+               updated_at = datetime('now')`,
+          )
+          .bind(d, referenceDomain),
+      ),
+    );
+  }
+
+  if (tags.length) {
+    for (let i = 0; i < validDomains.length; i += CHUNK) {
+      const slice = validDomains.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(",");
+      const idRows = await db
+        .prepare(`SELECT id FROM sites WHERE domain IN (${placeholders})`)
+        .bind(...slice)
+        .all<{ id: number }>();
+      const tagStmts = [];
+      for (const row of idRows.results || []) {
+        for (const t of tags) {
+          tagStmts.push(
+            db
+              .prepare(`INSERT OR IGNORE INTO site_tags (site_id, tag) VALUES (?, ?)`)
+              .bind(row.id, t),
+          );
+        }
+      }
+      for (let j = 0; j < tagStmts.length; j += CHUNK) {
+        await db.batch(tagStmts.slice(j, j + CHUNK));
+      }
+    }
+  }
+
+  const msg = `批量入库完成：处理 ${validDomains.length} 个域名${referenceDomain ? `（对标 ${referenceDomain}）` : ""}${invalidCount ? `，忽略无效 ${invalidCount} 条` : ""}；新站将在后续分批轮询中自动建基线`;
+  const redirectUrl = referenceDomain
+    ? `/sites?ref=${encodeURIComponent(referenceDomain)}&flash=${encodeURIComponent(msg)}`
+    : `/sites?flash=${encodeURIComponent(msg)}`;
+  return c.redirect(redirectUrl);
 });
 
 app.get("/sites/:id", async (c) => {
@@ -574,7 +777,7 @@ app.get("/runs", async (c) => {
   const body = `
     <div class="card">
       <h2>扫描日志</h2>
-      <p class="muted">定时任务：每天 UTC 02:00（上海时间 10:00）。手动全量扫描需管理员令牌。</p>
+      <p class="muted">分批轮询：每 30 分钟自动扫描最久未扫的 20 个启用站点（跳过 12 小时内已扫站点）；每日 UTC 02:00（上海时间 10:00）同步 GSC + GA4 数据看板。</p>
       <table>
         <thead><tr><th>开始</th><th>结束</th><th>范围</th><th>状态</th><th>找到</th><th>新增</th><th>触发</th><th>错误</th></tr></thead>
         <tbody>
@@ -601,6 +804,14 @@ app.get("/runs", async (c) => {
   );
 });
 
+function parseScanBatchOpts(query: (k: string) => string | undefined): { limit?: number; staleHours?: number } {
+  const rawLimit = (query("limit") || "").trim().toLowerCase();
+  const rawStale = (query("stale_hours") || "").trim();
+  const limit = rawLimit === "all" ? undefined : rawLimit ? Number(rawLimit) || 20 : 20;
+  const staleHours = rawStale ? Number(rawStale) || undefined : undefined;
+  return { limit, staleHours };
+}
+
 /* -------------------- Manual scan API -------------------- */
 app.post("/api/scan", async (c) => {
   const token =
@@ -625,23 +836,21 @@ app.post("/api/scan", async (c) => {
     return c.json({ ok: !result.error, ...result });
   }
 
-  // Full scan may exceed wall time for many sites — kick via waitUntil
+  const batchOpts = parseScanBatchOpts((k) => c.req.query(k));
   const executionCtx = c.executionCtx;
-  const promise = runAllScans(c.env, "manual");
+  const promise = runAllScans(c.env, "manual", batchOpts);
   if (executionCtx?.waitUntil) {
     executionCtx.waitUntil(promise);
-    return c.json({ ok: true, started: true, mode: "background" });
+    return c.json({ ok: true, started: true, mode: "background", ...batchOpts });
   }
   const summary = await promise;
-  return c.json({ ok: true, ...summary });
+  return c.json({ success: true, ...summary });
 });
 
 app.get("/api/scan", async (c) => {
-  // Convenience GET with ?token=
   const token = c.req.query("token");
   const ok = await verifyAdminToken(token, c.env.ADMIN_TOKEN);
   if (!ok) return c.json({ error: "unauthorized" }, 401);
-  // Reuse POST logic by redirecting internally
   const siteId = c.req.query("site_id");
   if (siteId) {
     const site = await c.env.DB
@@ -653,8 +862,9 @@ app.get("/api/scan", async (c) => {
     await refreshNew7dCounts(c.env.DB);
     return c.json({ ok: !result.error, ...result });
   }
-  const summary = await runAllScans(c.env, "manual");
-  return c.json({ ok: true, ...summary });
+  const batchOpts = parseScanBatchOpts((k) => c.req.query(k));
+  const summary = await runAllScans(c.env, "manual", batchOpts);
+  return c.json({ success: true, ...summary });
 });
 
 app.get("/api/health", async (c) => {
@@ -668,21 +878,27 @@ app.get("/api/health", async (c) => {
     app: c.env.APP_NAME,
     sites: count?.n ?? 0,
     metrics_sites: metricsCount?.n ?? 0,
-    cron: "0 2 * * * UTC (= 10:00 Asia/Shanghai)",
+    crons: [
+      "*/30 * * * * (batch sitemap scan: 20 stale sites / 12h window)",
+      "0 2 * * * UTC (= 10:00 Asia/Shanghai, GSC + GA4 metrics sync)",
+    ],
   });
 });
 
 export default {
   fetch: app.fetch,
-  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
     console.log(
       JSON.stringify({ message: "cron_fired", cron: event.cron, scheduledTime: event.scheduledTime }),
     );
     ctx.waitUntil(
       (async () => {
-        await runAllScans(env, "cron");
-        const metrics = await syncAllMetrics(env);
-        console.log(JSON.stringify({ message: "metrics_sync_done", ...metrics }));
+        if (event.cron === "0 2 * * *") {
+          const metrics = await syncAllMetrics(env);
+          console.log(JSON.stringify({ message: "metrics_sync_done", ...metrics }));
+          return;
+        }
+        await runAllScans(env, "cron", { limit: 20, staleHours: 12 });
       })(),
     );
   },

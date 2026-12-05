@@ -96,6 +96,7 @@ async function fetchAndStoreTdh(
         Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
       },
       redirect: "follow",
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       await db
@@ -143,7 +144,7 @@ async function fetchAndStoreTdh(
       merged.set(c, offset);
       offset += c.byteLength;
     }
-    const html = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    const html = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(merged);
     const tdh = extractTdh(html);
     await db
       .prepare(
@@ -357,11 +358,49 @@ export async function scanSite(
   }
 }
 
+export interface RunScansOptions {
+  limit?: number;
+  staleHours?: number;
+}
+
 export async function runAllScans(
   env: Env,
   triggerType: "cron" | "manual",
+  opts?: RunScansOptions,
 ): Promise<{ sites: number; ok: number; fail: number }> {
   const db = env.DB;
+  const limit = opts?.limit && opts.limit > 0 ? Math.min(Math.floor(opts.limit), 500) : null;
+  const staleHours =
+    opts?.staleHours != null && opts.staleHours > 0 ? Math.min(Math.floor(opts.staleHours), 168) : null;
+
+  const whereParts = ["enabled = 1"];
+  const params: unknown[] = [];
+  if (staleHours) {
+    whereParts.push(`(last_scan_at IS NULL OR last_scan_at < datetime('now', ?))`);
+    params.push(`-${staleHours} hours`);
+  }
+
+  let sql = `
+    SELECT * FROM sites
+    WHERE ${whereParts.join(" AND ")}
+    ORDER BY CASE WHEN last_scan_at IS NULL THEN 0 ELSE 1 END ASC, last_scan_at ASC, id ASC
+  `;
+  if (limit) {
+    sql += ` LIMIT ?`;
+    params.push(limit);
+  }
+
+  const sites = await db
+    .prepare(sql)
+    .bind(...params)
+    .all<SiteRow>();
+  const batch = sites.results || [];
+
+  if (batch.length === 0) {
+    console.log(JSON.stringify({ message: "scan_batch_empty", triggerType, limit, staleHours }));
+    return { sites: 0, ok: 0, fail: 0 };
+  }
+
   const globalRun = await db
     .prepare(
       `INSERT INTO scan_runs (site_id, status, trigger_type) VALUES (NULL, 'running', ?) RETURNING id`,
@@ -369,28 +408,30 @@ export async function runAllScans(
     .bind(triggerType)
     .first<{ id: number }>();
 
-  const sites = await db
-    .prepare(`SELECT * FROM sites WHERE enabled = 1 ORDER BY id ASC`)
-    .all<SiteRow>();
-
   let ok = 0;
   let fail = 0;
   let totalFound = 0;
   let totalNew = 0;
 
-  for (const site of sites.results || []) {
+  for (const site of batch) {
     const result = await scanSite(env, site, triggerType);
     totalFound += result.urlsFound;
     totalNew += result.urlsNew;
     if (result.error) fail++;
     else ok++;
     // polite gap between sites
-    await sleep(400);
+    await sleep(300);
   }
 
   await refreshNew7dCounts(db);
 
   if (globalRun?.id) {
+    const summaryNote = [
+      limit ? `batch ${batch.length}` : `all ${batch.length}`,
+      fail ? `${fail} site(s) failed` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     await db
       .prepare(
         `UPDATE scan_runs SET finished_at = datetime('now'), status = ?, urls_found = ?, urls_new = ?, error_message = ? WHERE id = ?`,
@@ -399,7 +440,7 @@ export async function runAllScans(
         fail && !ok ? "fail" : "ok",
         totalFound,
         totalNew,
-        fail ? `${fail} site(s) failed` : null,
+        fail ? summaryNote : null,
         globalRun.id,
       )
       .run();
@@ -409,7 +450,9 @@ export async function runAllScans(
     JSON.stringify({
       message: "scan_all_done",
       triggerType,
-      sites: (sites.results || []).length,
+      limit,
+      staleHours,
+      sites: batch.length,
       ok,
       fail,
       totalFound,
@@ -417,6 +460,6 @@ export async function runAllScans(
     }),
   );
 
-  return { sites: (sites.results || []).length, ok, fail };
+  return { sites: batch.length, ok, fail };
 }
 

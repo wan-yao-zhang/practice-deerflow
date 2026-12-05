@@ -1,6 +1,6 @@
-import { referenceLink, referenceLinks } from "../lib/reference";
+import { normalizeReference, referenceLink, referenceLinks } from "../lib/reference";
 import { Hono } from "hono";
-import { KEYWORD_STATS_SQL } from "../lib/keyword-stats";
+import { buildKeywordStatsSql } from "../lib/keyword-stats";
 import { daysAgoUtc, shanghaiTodayBoundsUtc, toShanghai } from "../lib/time";
 import { escapeHtml as e, layout } from "./layout";
 
@@ -10,22 +10,35 @@ keywordRoutes.get("/", async c => {
   const range = ["today", "7d", "all"].includes(c.req.query("range") || "") ? c.req.query("range")! : "7d";
   const mode = c.req.query("mode") === "active" ? "active" : "new";
   const sort = c.req.query("sort") === "sites" ? "sites" : "recent";
+  const ref = normalizeReference(c.req.query("ref") || "") || "";
   const since = range === "all" ? "1970-01-01 00:00:00" : range === "today" ? shanghaiTodayBoundsUtc().start : daysAgoUtc(7);
   const q = (c.req.query("q") || "").trim();
-  const result = await c.env.DB.prepare(KEYWORD_STATS_SQL + `
+
+  const refListRes = await c.env.DB.prepare(
+    `SELECT DISTINCT reference_domain FROM sites WHERE reference_domain IS NOT NULL AND reference_domain != '' ORDER BY reference_domain ASC`,
+  ).all<{ reference_domain: string }>();
+  const refDomains = (refListRes.results || []).map(r => r.reference_domain);
+
+  const params: unknown[] = [];
+  if (ref) params.push(ref);
+  params.push(since, since, q.normalize("NFKC").toLowerCase());
+
+  const result = await c.env.DB.prepare(buildKeywordStatsSql(Boolean(ref)) + `
     WHERE ${mode === "new" ? "w.first_seen" : "w.last_seen"} >= ?
     AND instr(w.keyword, ?) > 0
     ORDER BY ${sort === "sites" ? "w.new_sites DESC," : ""}
     ${mode === "new" ? "w.first_seen" : "w.last_seen"} DESC, w.keyword ASC LIMIT 200
-  `).bind(since, since, q.normalize("NFKC").toLowerCase()).all<{
+  `).bind(...params).all<{
     reference_domains: string | null; keyword: string; first_seen: string; first_sites: string; new_sites: number; total_sites: number;
   }>();
   const rows = result.results || [];
-  const options = (items: string[][], selected: string) => items.map(([v, label]) => `<option value="${v}"${v === selected ? " selected" : ""}>${label}</option>`).join("");
+  const options = (items: string[][], selected: string) => items.map(([v, label]) => `<option value="${e(v)}"${v === selected ? " selected" : ""}>${e(label)}</option>`).join("");
+  const refOptions = [["", "全部参考网站"], ...refDomains.map(d => [d, d])];
   return c.html(layout({ title: "关键词动态", active: "keywords", body: `
     <div class="card"><h2>关键词动态</h2>
     <p class="muted">仅统计监控范围内已确认的主关键词。时间为监控首次发现时间，并非真实上线时间或全网首发。</p>
     <form class="filters" action="/keywords" method="get">
+      <label>参考网站<select name="ref">${options(refOptions, ref)}</select></label>
       <label>口径<select name="mode">${options([["new", "首次出现的词"], ["active", "有新增页面的词"]], mode)}</select></label>
       <label>时间<select name="range">${options([["today", "今天（上海）"], ["7d", "近7天"], ["all", "全部"]], range)}</select></label>
       <label>排序<select name="sort">${options([["recent", "最近发现"], ["sites", "新增站点最多"]], sort)}</select></label>
