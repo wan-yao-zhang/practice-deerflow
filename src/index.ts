@@ -10,6 +10,7 @@ import { ALL_TAGS, TAG_LABELS, type DiscoveryRow, type SiteRow, type TagKey } fr
 import { refreshNew7dCounts, runAllScans, scanSite, verifyAdminToken } from "./scan/runner";
 import { escapeHtml, layout } from "./ui/layout";
 import { metricsRoutes } from "./ui/metrics";
+import { backlinksRoutes } from "./ui/backlinks";
 import { syncAllMetrics } from "./metrics/sync";
 
 type AppEnv = { Bindings: Env };
@@ -17,6 +18,7 @@ type AppEnv = { Bindings: Env };
 const app = new Hono<AppEnv>();
 app.route("/keywords", keywordRoutes);
 app.route("/metrics", metricsRoutes);
+app.route("/backlinks", backlinksRoutes);
 
 function normalizeDomain(input: string): string | null {
   let s = input.trim().toLowerCase();

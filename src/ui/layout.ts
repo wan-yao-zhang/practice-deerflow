@@ -10,7 +10,7 @@ export function escapeHtml(s: string | null | undefined): string {
 
 export function layout(opts: {
   title: string;
-  active: "home" | "sites" | "runs" | "keywords" | "metrics";
+  active: "home" | "sites" | "runs" | "keywords" | "metrics" | "backlinks";
   body: string;
   flash?: string | null;
 }): string {
@@ -119,6 +119,43 @@ export function layout(opts: {
     .clicks-sparkline { display: block; }
     .tdh dt { color: var(--muted); font-size: 12px; margin-top: 8px; }
     .tdh dd { margin: 2px 0 0; }
+    .subnav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .subnav a {
+      padding: 6px 12px; border-radius: 8px; font-size: 13px; color: var(--muted);
+      background: var(--panel); border: 1px solid var(--border);
+    }
+    .subnav a.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .grade {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 24px; padding: 1px 7px; border-radius: 6px; font-size: 12px; font-weight: 700;
+    }
+    .grade-S { background: #78350f; color: #fde68a; border: 1px solid #f59e0b; }
+    .grade-A { background: #14532d; color: #86efac; border: 1px solid #22c55e; }
+    .grade-B { background: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6; }
+    .grade-C { background: #334155; color: #cbd5e1; border: 1px solid #475569; }
+    .grade-unrated { background: #1f2937; color: #9ca3af; border: 1px dashed #4b5563; }
+    .pill-seed { background: #78350f; color: #fde68a; border: 1px solid #d97706; }
+    .pill-traffic { background: #164e63; color: #67e8f9; border: 1px solid #06b6d4; }
+    .pill-live { background: #14532d; color: #86efac; }
+    .pill-pending_review { background: #713f12; color: #fde047; }
+    .pill-paused, .pill-todo_retry { background: #334155; color: #e2e8f0; }
+    .pill-skip { background: #450a0a; color: #fca5a5; }
+    .pill-draft { background: #1e3a8a; color: #bfdbfe; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .kpi { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .kpi .lb { font-size: 12px; color: var(--muted); }
+    .kpi .vl { font-size: 22px; font-weight: 700; margin-top: 2px; }
+    .bar-line { display: grid; grid-template-columns: 120px 1fr 120px; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 13px; }
+    .bar-bg { height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fg { height: 100%; background: var(--accent); border-radius: 999px; }
+    .bar-fg.ok { background: var(--accent2); }
+    .bar-fg.high { background: var(--danger); }
+    .bar-fg.low { background: var(--warn); }
+    .rule-banner {
+      background: #1e293b; border-left: 4px solid #f59e0b; border-radius: 8px;
+      padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+    }
+    .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
     footer {
       margin-top: 28px; color: var(--muted); font-size: 12px;
       border-top: 1px solid var(--border); padding-top: 14px;
@@ -139,6 +176,7 @@ export function layout(opts: {
         ${nav("home", "/", "新页面")}
         ${nav("keywords", "/keywords", "关键词动态")}
         ${nav("metrics", "/metrics", "数据看板")}
+        ${nav("backlinks", "/backlinks", "外链工作台")}
         ${nav("sites", "/sites", "站点库")}
         ${nav("runs", "/runs", "扫描日志")}
       </nav>
