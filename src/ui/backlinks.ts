@@ -30,7 +30,12 @@ import {
   type SubmissionStatus,
   type TargetPageItem,
 } from "../lib/backlink-types";
-import { extractRootDomain, parseSemrushOrUrlInput } from "../backlinks/parser";
+import {
+  extractRootDomain,
+  inferContentCarrier,
+  inferResourceType,
+  parseSemrushOrUrlInput,
+} from "../backlinks/parser";
 import { getProjectHealthStats } from "../backlinks/stats";
 import { checkUrlHttpStatus, syncResourceRollup, verifyPublishedLink } from "../backlinks/verifier";
 import { toShanghai } from "../lib/time";
@@ -1265,6 +1270,373 @@ backlinksRoutes.post("/api/import", async (c) => {
   }
 
   return c.json({ ok: true, inserted, updated });
+});
+
+/* ============================================================================
+ * AGENT APIS:
+ *   POST /backlinks/api/log   - real-time log as other agents submit/skip
+ *   GET  /backlinks/api/next  - fetch site profile, pinned rules & unused targets
+ * ========================================================================== */
+interface AgentLogItem {
+  site?: string;
+  platform?: string;
+  platform_url?: string;
+  root_domain?: string;
+  submit_url?: string;
+  status?: SubmissionStatus;
+  target_url?: string;
+  anchor_type?: AnchorType;
+  anchor_text?: string;
+  published_url?: string;
+  resource_type?: ResourceType;
+  content_carrier?: ContentCarrier;
+  language?: string;
+  pricing?: PricingType;
+  auth_type?: string;
+  grade?: ResourceGrade;
+  is_seed?: boolean | number;
+  brings_traffic?: boolean | number;
+  requires_badge?: boolean | number;
+  dr?: number;
+  monthly_traffic?: number;
+  citation_angle?: string;
+  skip_reason?: string;
+  findings?: string;
+  account_note?: string;
+  notes?: string;
+  google_indexed?: boolean | number;
+  verify?: boolean;
+  source_batch?: string;
+}
+
+backlinksRoutes.post("/api/log", async (c) => {
+  const db = c.env.DB;
+  let body: AgentLogItem | { items?: AgentLogItem[] };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+
+  const items: AgentLogItem[] = Array.isArray((body as { items?: AgentLogItem[] }).items)
+    ? (body as { items: AgentLogItem[] }).items
+    : [body as AgentLogItem];
+
+  const validStatuses = new Set<string>(["draft", "pending_review", "live", "todo_retry", "paused", "skip"]);
+  const validAnchors = new Set<string>(["naked", "brand", "partial", "generic", "exact", "website_field", "image"]);
+  const validGrades = new Set<string>(["S", "A", "B", "C", "unrated"]);
+
+  const results: Array<Record<string, unknown>> = [];
+
+  for (const it of items) {
+    const rawSite = (it.site || "").trim();
+    const siteHost = extractRootDomain(rawSite) || rawSite.toLowerCase().replace(/^https?:\/\//, "").split(/[/?#]/)[0];
+    const rawPlatform = (it.platform_url || it.platform || it.submit_url || it.root_domain || it.published_url || "").trim();
+    const rootDomain = extractRootDomain(rawPlatform);
+
+    if (!siteHost || !rootDomain) {
+      results.push({ ok: false, error: "Missing valid site or platform/root_domain", input: { site: it.site, platform: rawPlatform } });
+      continue;
+    }
+
+    // 1. Find or auto-create project
+    let project = await db
+      .prepare(`SELECT id, host FROM bl_projects WHERE host = ?`)
+      .bind(siteHost)
+      .first<{ id: number; host: string }>();
+
+    if (!project) {
+      const defaultTargets: TargetPageItem[] = [{ url: `https://${siteHost}/`, label: "首页", kind: "home" }];
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO bl_projects (host, display_name, register_email, target_pages_json)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .bind(siteHost, siteHost, `hi@${siteHost}`, JSON.stringify(defaultTargets))
+        .run();
+      project = await db
+        .prepare(`SELECT id, host FROM bl_projects WHERE host = ?`)
+        .bind(siteHost)
+        .first<{ id: number; host: string }>();
+    }
+    if (!project) {
+      results.push({ ok: false, error: `Failed to resolve project ${siteHost}` });
+      continue;
+    }
+
+    // 2. Find or auto-create resource
+    const status: SubmissionStatus = validStatuses.has(it.status || "") ? (it.status as SubmissionStatus) : "pending_review";
+    const submitUrl =
+      it.submit_url ||
+      (it.platform_url && /^https?:\/\//i.test(it.platform_url) ? it.platform_url : null) ||
+      (it.platform && /^https?:\/\//i.test(it.platform) ? it.platform : null);
+    const urlsForInfer = [submitUrl, it.published_url].filter((u): u is string => Boolean(u));
+    const inferredType = it.resource_type || inferResourceType(urlsForInfer, "directory");
+    const inferredCarrier = it.content_carrier || inferContentCarrier(rootDomain, urlsForInfer, "general");
+    const grade = validGrades.has(it.grade || "") ? (it.grade as ResourceGrade) : undefined;
+    const isSeed = it.is_seed ? 1 : grade === "S" ? 1 : 0;
+    const bringsTraffic = it.brings_traffic ? 1 : 0;
+    const requiresBadge = it.requires_badge ? 1 : 0;
+    const skipReason = (it.skip_reason || (status === "skip" ? it.notes : "") || "").trim() || null;
+
+    let resource = await db
+      .prepare(`SELECT id FROM bl_resources WHERE root_domain = ?`)
+      .bind(rootDomain)
+      .first<{ id: number }>();
+
+    if (!resource) {
+      await db
+        .prepare(
+          `INSERT INTO bl_resources
+           (root_domain, name, submit_url, resource_type, content_carrier, language, pricing, auth_type,
+            monthly_traffic, dr, grade, is_seed, brings_traffic, requires_badge, source_batch,
+            skip_reason, citation_angle, findings)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          rootDomain,
+          rootDomain,
+          submitUrl,
+          inferredType,
+          inferredCarrier,
+          it.language || "en",
+          it.pricing || "free",
+          it.auth_type || "unknown",
+          it.monthly_traffic ?? null,
+          it.dr ?? null,
+          grade || "unrated",
+          isSeed,
+          bringsTraffic,
+          requiresBadge,
+          it.source_batch || "agent-log",
+          skipReason,
+          it.citation_angle?.trim() || null,
+          it.findings?.trim() || null,
+        )
+        .run();
+      resource = await db
+        .prepare(`SELECT id FROM bl_resources WHERE root_domain = ?`)
+        .bind(rootDomain)
+        .first<{ id: number }>();
+    } else {
+      await db
+        .prepare(
+          `UPDATE bl_resources
+           SET submit_url = COALESCE(?, submit_url),
+               resource_type = COALESCE(?, resource_type),
+               content_carrier = COALESCE(?, content_carrier),
+               pricing = COALESCE(?, pricing),
+               auth_type = COALESCE(?, auth_type),
+               monthly_traffic = COALESCE(?, monthly_traffic),
+               dr = COALESCE(?, dr),
+               grade = COALESCE(?, grade),
+               is_seed = CASE WHEN ? = 1 THEN 1 ELSE is_seed END,
+               brings_traffic = CASE WHEN ? = 1 THEN 1 ELSE brings_traffic END,
+               requires_badge = CASE WHEN ? = 1 THEN 1 ELSE requires_badge END,
+               skip_reason = COALESCE(?, skip_reason),
+               citation_angle = COALESCE(?, citation_angle),
+               findings = COALESCE(?, findings),
+               updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(
+          submitUrl,
+          it.resource_type ?? null,
+          it.content_carrier ?? null,
+          it.pricing ?? null,
+          it.auth_type ?? null,
+          it.monthly_traffic ?? null,
+          it.dr ?? null,
+          grade ?? null,
+          isSeed,
+          bringsTraffic,
+          requiresBadge,
+          skipReason,
+          it.citation_angle?.trim() || null,
+          it.findings?.trim() || null,
+          resource.id,
+        )
+        .run();
+    }
+
+    if (!resource) {
+      results.push({ ok: false, error: `Failed to resolve resource ${rootDomain}` });
+      continue;
+    }
+
+    // 3. Upsert submission
+    const anchorType: AnchorType = validAnchors.has(it.anchor_type || "")
+      ? (it.anchor_type as AnchorType)
+      : "naked";
+    const googleIndexed = it.google_indexed ? 1 : 0;
+    const submittedAt = status === "live" || status === "pending_review" ? new Date().toISOString() : null;
+
+    await db
+      .prepare(
+        `INSERT INTO bl_submissions
+         (project_id, resource_id, status, target_url, anchor_type, anchor_text,
+          published_url, google_indexed, indexed_at, account_note, notes, submitted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END, ?, ?, ?)
+         ON CONFLICT(project_id, resource_id) DO UPDATE SET
+           status = excluded.status,
+           target_url = COALESCE(excluded.target_url, bl_submissions.target_url),
+           anchor_type = excluded.anchor_type,
+           anchor_text = COALESCE(excluded.anchor_text, bl_submissions.anchor_text),
+           published_url = COALESCE(excluded.published_url, bl_submissions.published_url),
+           google_indexed = MAX(excluded.google_indexed, bl_submissions.google_indexed),
+           indexed_at = CASE WHEN excluded.google_indexed = 1 AND bl_submissions.indexed_at IS NULL THEN datetime('now') ELSE bl_submissions.indexed_at END,
+           account_note = COALESCE(excluded.account_note, bl_submissions.account_note),
+           notes = COALESCE(excluded.notes, bl_submissions.notes),
+           submitted_at = COALESCE(bl_submissions.submitted_at, excluded.submitted_at),
+           updated_at = datetime('now')`,
+      )
+      .bind(
+        project.id,
+        resource.id,
+        status,
+        it.target_url?.trim() || null,
+        anchorType,
+        it.anchor_text?.trim() || null,
+        it.published_url?.trim() || null,
+        googleIndexed,
+        googleIndexed,
+        it.account_note?.trim() || null,
+        it.notes?.trim() || null,
+        submittedAt,
+      )
+      .run();
+
+    const subRow = await db
+      .prepare(`SELECT id, status, published_url FROM bl_submissions WHERE project_id = ? AND resource_id = ?`)
+      .bind(project.id, resource.id)
+      .first<{ id: number; status: string; published_url: string | null }>();
+
+    // 4. Optional live link verification
+    let verified: Record<string, unknown> | null = null;
+    if (it.verify && subRow?.published_url) {
+      const v = await verifyPublishedLink(subRow.published_url, project.host, c.env.USER_AGENT);
+      await db
+        .prepare(
+          `UPDATE bl_submissions
+           SET http_status = ?, link_found = ?, measured_rel = COALESCE(?, measured_rel),
+               has_utm_or_ref = ?, last_checked_at = datetime('now'),
+               status = CASE WHEN ? = 1 THEN 'live' ELSE status END,
+               updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(v.httpStatus, v.linkFound ? 1 : 0, v.measuredRel, v.hasUtmOrRef ? 1 : 0, v.linkFound ? 1 : 0, subRow.id)
+        .run();
+      verified = {
+        httpStatus: v.httpStatus,
+        linkFound: v.linkFound,
+        measuredRel: v.measuredRel,
+        hasUtmOrRef: v.hasUtmOrRef,
+        error: v.error,
+      };
+    }
+
+    // 5. Roll up to master bl_resources
+    await syncResourceRollup(db, resource.id);
+
+    results.push({
+      ok: true,
+      site: project.host,
+      root_domain: rootDomain,
+      project_id: project.id,
+      resource_id: resource.id,
+      submission_id: subRow?.id ?? null,
+      status: verified?.linkFound ? "live" : status,
+      verified,
+    });
+  }
+
+  return c.json({
+    ok: true,
+    logged: results.filter((r) => r.ok).length,
+    results,
+  });
+});
+
+backlinksRoutes.get("/api/next", async (c) => {
+  const db = c.env.DB;
+  const rawSite = (c.req.query("site") || "").trim();
+  const siteHost = extractRootDomain(rawSite) || rawSite.toLowerCase().replace(/^https?:\/\//, "").split(/[/?#]/)[0];
+  const limit = Math.min(50, Math.max(1, Number(c.req.query("limit") || 10)));
+  const carrier = (c.req.query("carrier") || "").trim();
+  const type = (c.req.query("type") || "").trim();
+  const trafficOnly = c.req.query("traffic") === "1";
+  const seedOnly = c.req.query("seed") === "1";
+
+  const project = siteHost
+    ? await db.prepare(`SELECT * FROM bl_projects WHERE host = ?`).bind(siteHost).first<BlProjectRow>()
+    : null;
+
+  const where: string[] = [`r.practice_status != 'skip'`];
+  const params: unknown[] = [];
+  if (project) {
+    where.push(`NOT EXISTS (SELECT 1 FROM bl_submissions s WHERE s.project_id = ? AND s.resource_id = r.id)`);
+    params.push(project.id);
+  }
+  if (carrier) {
+    where.push(`r.content_carrier = ?`);
+    params.push(carrier);
+  }
+  if (type) {
+    where.push(`r.resource_type = ?`);
+    params.push(type);
+  }
+  if (trafficOnly) where.push(`r.brings_traffic = 1`);
+  if (seedOnly) where.push(`r.is_seed = 1`);
+
+  params.push(limit);
+
+  const candidates = (
+    await db
+      .prepare(
+        `SELECT id, root_domain, name, submit_url, sample_urls_json, resource_type, content_carrier,
+                language, pricing, auth_type, monthly_traffic, dr, grade, is_seed, brings_traffic,
+                practice_status, measured_rel, citation_angle, findings
+         FROM bl_resources r
+         WHERE ${where.join(" AND ")}
+         ORDER BY
+           r.is_seed DESC,
+           r.brings_traffic DESC,
+           CASE r.grade WHEN 'S' THEN 1 WHEN 'A' THEN 2 WHEN 'B' THEN 3 WHEN 'unrated' THEN 4 ELSE 5 END ASC,
+           COALESCE(r.dr, -1) DESC,
+           COALESCE(r.monthly_traffic, -1) DESC
+         LIMIT ?`,
+      )
+      .bind(...params)
+      .all<BlResourceRow>()
+  ).results || [];
+
+  const pinnedRules = (
+    await db
+      .prepare(`SELECT id, title, rule_summary, conclusions FROM bl_reviews WHERE is_pinned_rule = 1 ORDER BY updated_at DESC LIMIT 10`)
+      .all<BlReviewRow>()
+  ).results || [];
+
+  return c.json({
+    ok: true,
+    site: siteHost || null,
+    project: project
+      ? {
+          id: project.id,
+          host: project.host,
+          display_name: project.display_name,
+          founder_name: project.founder_name,
+          register_email: project.register_email,
+          tagline: project.tagline,
+          short_desc: project.short_desc,
+          target_pages: safeJsonParse<TargetPageItem[]>(project.target_pages_json, []),
+        }
+      : null,
+    pinned_rules: pinnedRules.map((r) => r.rule_summary || r.conclusions || r.title),
+    candidates: candidates.map((r) => ({
+      ...r,
+      sample_urls: safeJsonParse<string[]>(r.sample_urls_json, []),
+    })),
+  });
 });
 
 /* ============================================================================
