@@ -1639,6 +1639,90 @@ backlinksRoutes.get("/api/next", async (c) => {
   });
 });
 
+/* JSON export/query for local enrichment scripts (e.g. AITDK traffic enricher) */
+backlinksRoutes.get("/api/resources", async (c) => {
+  const db = c.env.DB;
+  const missingTraffic = c.req.query("missing_traffic") === "1";
+  const missingDr = c.req.query("missing_dr") === "1";
+  const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") || 200)));
+
+  const where: string[] = [`practice_status != 'skip'`];
+  if (missingTraffic) where.push(`monthly_traffic IS NULL`);
+  if (missingDr) where.push(`dr IS NULL`);
+
+  const rows = (
+    await db
+      .prepare(
+        `SELECT id, root_domain, name, submit_url, resource_type, content_carrier, language,
+                pricing, monthly_traffic, dr, grade, is_seed, brings_traffic, practice_status,
+                measured_rel, source_batch, updated_at
+         FROM bl_resources
+         WHERE ${where.join(" AND ")}
+         ORDER BY is_seed DESC, id DESC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<BlResourceRow>()
+  ).results || [];
+
+  return c.json({ ok: true, count: rows.length, items: rows });
+});
+
+/* Batch verify up to 10 live submissions in one click (safe within CF Worker subrequest limits) */
+backlinksRoutes.post("/submissions/batch-verify", async (c) => {
+  const db = c.env.DB;
+  const form = await c.req.formData();
+  const redirect = String(form.get("redirect") || "/backlinks/reviews");
+  const limit = Math.min(10, Math.max(1, Number(form.get("limit") || 10)));
+
+  const rows = (
+    await db
+      .prepare(
+        `SELECT s.id, s.resource_id, s.published_url, p.host
+         FROM bl_submissions s
+         JOIN bl_projects p ON p.id = s.project_id
+         WHERE s.status IN ('live', 'pending_review')
+           AND s.published_url IS NOT NULL
+           AND s.published_url != ''
+         ORDER BY COALESCE(s.last_checked_at, '1970-01-01') ASC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<{ id: number; resource_id: number; published_url: string; host: string }>()
+  ).results || [];
+
+  let foundCnt = 0;
+  let checkedCnt = 0;
+  for (const row of rows) {
+    const res = await verifyPublishedLink(row.published_url, row.host, c.env.USER_AGENT);
+    checkedCnt++;
+    if (res.linkFound) foundCnt++;
+    await db
+      .prepare(
+        `UPDATE bl_submissions
+         SET http_status = ?, link_found = ?, measured_rel = COALESCE(?, measured_rel),
+             has_utm_or_ref = ?, last_checked_at = datetime('now'),
+             status = CASE WHEN ? = 1 THEN 'live' ELSE status END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(
+        res.httpStatus,
+        res.linkFound ? 1 : 0,
+        res.measuredRel,
+        res.hasUtmOrRef ? 1 : 0,
+        res.linkFound ? 1 : 0,
+        row.id,
+      )
+      .run();
+    await syncResourceRollup(db, row.resource_id);
+  }
+
+  return c.redirect(
+    flashUrl(redirect, `批量核对完成：共核对 ${checkedCnt} 条，其中 ${foundCnt} 条确认链接在页内`),
+  );
+});
+
 /* ============================================================================
  * 4. SITE PROFILES: GET /backlinks/projects & /backlinks/projects/:id
  * ========================================================================== */
@@ -1913,11 +1997,18 @@ backlinksRoutes.get("/reviews", async (c) => {
     <div class="card">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px">
         <h2 style="margin:0">单站健康体检与 GSC 联动</h2>
-        <form method="get" action="/backlinks/reviews" class="filters">
-          <select name="project_id" onchange="this.form.submit()">
-            ${projects.map((p) => `<option value="${p.id}"${p.id === currentProject?.id ? " selected" : ""}>${escapeHtml(p.display_name)} (${escapeHtml(p.host)})</option>`).join("")}
-          </select>
-        </form>
+        <div class="actions">
+          <form method="post" action="/backlinks/submissions/batch-verify" style="display:inline">
+            <input type="hidden" name="limit" value="10" />
+            <input type="hidden" name="redirect" value="/backlinks/reviews${currentProject ? `?project_id=${currentProject.id}` : ""}" />
+            <button type="submit" class="btn-sm secondary">一键批量核对最久未查的 10 条上线链接</button>
+          </form>
+          <form method="get" action="/backlinks/reviews" class="filters">
+            <select name="project_id" onchange="this.form.submit()">
+              ${projects.map((p) => `<option value="${p.id}"${p.id === currentProject?.id ? " selected" : ""}>${escapeHtml(p.display_name)} (${escapeHtml(p.host)})</option>`).join("")}
+            </select>
+          </form>
+        </div>
       </div>
       ${
         health && currentProject

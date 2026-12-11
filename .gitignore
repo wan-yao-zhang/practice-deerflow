@@ -7,3 +7,4 @@ dist/
 worker-configuration.d.ts
 .admin_token
 DEPLOY_NOTES.txt
+.aitdk-cache.json
