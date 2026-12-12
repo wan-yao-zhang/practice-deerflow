@@ -144,13 +144,26 @@ export async function checkUrlHttpStatus(
 }
 
 /**
+ * Compute days elapsed between two ISO/SQLite timestamps (returns null if invalid).
+ */
+export function diffDaysBetween(startIso: string | null | undefined, endIso: string | null | undefined): number | null {
+  if (!startIso || !endIso) return null;
+  const s = Date.parse(startIso.includes("T") ? startIso : `${startIso.replace(" ", "T")}Z`);
+  const e = Date.parse(endIso.includes("T") ? endIso : `${endIso.replace(" ", "T")}Z`);
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+  const days = (e - s) / 86_400_000;
+  return days < 0 ? 0 : Math.round(days * 10) / 10;
+}
+
+/**
  * Roll up all submissions for a resource back into `bl_resources` fixed columns:
- * practice_status (5-level priority), measured_rel, measured_at, used_sites_json.
+ * practice_status (5-level priority), measured_rel, measured_at, avg_index_days, used_sites_json.
  */
 export async function syncResourceRollup(db: D1Database, resourceId: number): Promise<void> {
   const subs = await db
     .prepare(
-      `SELECT s.status, s.measured_rel, s.last_checked_at, s.google_indexed, s.updated_at, p.host
+      `SELECT s.status, s.measured_rel, s.last_checked_at, s.google_indexed,
+              s.submitted_at, s.created_at, s.indexed_at, s.updated_at, p.host
        FROM bl_submissions s
        JOIN bl_projects p ON p.id = s.project_id
        WHERE s.resource_id = ?`,
@@ -161,6 +174,9 @@ export async function syncResourceRollup(db: D1Database, resourceId: number): Pr
       measured_rel: string | null;
       last_checked_at: string | null;
       google_indexed: number;
+      submitted_at: string | null;
+      created_at: string;
+      indexed_at: string | null;
       updated_at: string;
       host: string;
     }>();
@@ -173,6 +189,7 @@ export async function syncResourceRollup(db: D1Database, resourceId: number): Pr
   let latestRel: string | null = null;
   let latestMeasuredAt: string | null = null;
   const usedSites = new Set<string>();
+  const indexDurations: number[] = [];
 
   for (const r of rows) {
     if (r.status !== "draft" && r.status !== "skip") {
@@ -189,7 +206,16 @@ export async function syncResourceRollup(db: D1Database, resourceId: number): Pr
       latestRel = r.measured_rel;
       latestMeasuredAt = r.last_checked_at || r.updated_at;
     }
+    if (r.google_indexed && r.indexed_at) {
+      const d = diffDaysBetween(r.submitted_at || r.created_at, r.indexed_at);
+      if (d != null) indexDurations.push(d);
+    }
   }
+
+  const avgIndexDays =
+    indexDurations.length > 0
+      ? Math.round((indexDurations.reduce((a, b) => a + b, 0) / indexDurations.length) * 10) / 10
+      : null;
 
   const current = await db
     .prepare(`SELECT used_sites_json, measured_rel, measured_at FROM bl_resources WHERE id = ?`)
@@ -205,6 +231,7 @@ export async function syncResourceRollup(db: D1Database, resourceId: number): Pr
        SET practice_status = ?,
            measured_rel = COALESCE(?, measured_rel),
            measured_at = COALESCE(?, measured_at),
+           avg_index_days = COALESCE(?, avg_index_days),
            used_sites_json = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
@@ -213,6 +240,7 @@ export async function syncResourceRollup(db: D1Database, resourceId: number): Pr
       bestStatus,
       latestRel,
       latestMeasuredAt,
+      avgIndexDays,
       JSON.stringify(Array.from(usedSites)),
       resourceId,
     )

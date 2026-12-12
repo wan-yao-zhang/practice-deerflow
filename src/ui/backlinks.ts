@@ -37,7 +37,7 @@ import {
   parseSemrushOrUrlInput,
 } from "../backlinks/parser";
 import { getProjectHealthStats } from "../backlinks/stats";
-import { checkUrlHttpStatus, syncResourceRollup, verifyPublishedLink } from "../backlinks/verifier";
+import { checkUrlHttpStatus, diffDaysBetween, syncResourceRollup, verifyPublishedLink } from "../backlinks/verifier";
 import { toShanghai } from "../lib/time";
 import { escapeHtml, layout } from "./layout";
 
@@ -233,7 +233,16 @@ backlinksRoutes.get("/", async (c) => {
             ${s.content_carrier && s.content_carrier !== "general" ? `<span class="chip">${escapeHtml(CONTENT_CARRIER_LABELS[s.content_carrier] || s.content_carrier)}</span>` : ""}
             ${statusPill(s.status, SUBMISSION_STATUS_LABELS)}
             ${s.measured_rel ? `<span class="chip">${escapeHtml(s.measured_rel)}</span>` : ""}
-            ${s.google_indexed ? `<span class="chip pill-live">Google已收录</span>` : ""}
+            ${
+              s.google_indexed
+                ? `<span class="chip pill-live">Google已收录${(() => {
+                    const d = diffDaysBetween(s.submitted_at || s.created_at, s.indexed_at);
+                    return d != null ? ` · ${d}天` : "";
+                  })()}</span>`
+                : s.status === "live"
+                  ? `<span class="chip">已上线 ${diffDaysBetween(s.submitted_at || s.created_at, new Date().toISOString()) ?? 0}天未收</span>`
+                  : ""
+            }
             ${s.has_utm_or_ref ? `<span class="chip pill-skip">含ref/utm</span>` : ""}
             ${s.dr != null ? `<span class="muted" style="font-size:12px;margin-left:6px">DR ${s.dr}</span>` : ""}
             ${s.monthly_traffic != null ? `<span class="muted" style="font-size:12px;margin-left:6px">流量 ${fmtTraffic(s.monthly_traffic)}</span>` : ""}
@@ -694,6 +703,7 @@ backlinksRoutes.get("/resources", async (c) => {
         <td>
           ${statusPill(r.practice_status, PRACTICE_STATUS_LABELS)}
           ${r.measured_rel ? `<span class="chip">${escapeHtml(r.measured_rel)}</span>` : ""}
+          ${r.avg_index_days != null ? `<span class="chip pill-seed">均收 ${r.avg_index_days}天</span>` : ""}
           ${r.skip_reason ? `<div class="muted" style="font-size:12px;color:#fca5a5">${escapeHtml(r.skip_reason)}</div>` : ""}
           ${r.findings ? `<div class="muted" style="font-size:12px">${escapeHtml(r.findings.slice(0, 60))}</div>` : ""}
         </td>
@@ -1305,6 +1315,8 @@ interface AgentLogItem {
   account_note?: string;
   notes?: string;
   google_indexed?: boolean | number;
+  submitted_at?: string;
+  indexed_at?: string;
   verify?: boolean;
   source_batch?: string;
 }
@@ -1469,14 +1481,17 @@ backlinksRoutes.post("/api/log", async (c) => {
       ? (it.anchor_type as AnchorType)
       : "naked";
     const googleIndexed = it.google_indexed ? 1 : 0;
-    const submittedAt = status === "live" || status === "pending_review" ? new Date().toISOString() : null;
+    const submittedAt =
+      it.submitted_at?.trim() ||
+      (status === "live" || status === "pending_review" ? new Date().toISOString() : null);
+    const indexedAt = googleIndexed ? (it.indexed_at?.trim() || new Date().toISOString()) : null;
 
     await db
       .prepare(
         `INSERT INTO bl_submissions
          (project_id, resource_id, status, target_url, anchor_type, anchor_text,
           published_url, google_indexed, indexed_at, account_note, notes, submitted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id, resource_id) DO UPDATE SET
            status = excluded.status,
            target_url = COALESCE(excluded.target_url, bl_submissions.target_url),
@@ -1484,7 +1499,7 @@ backlinksRoutes.post("/api/log", async (c) => {
            anchor_text = COALESCE(excluded.anchor_text, bl_submissions.anchor_text),
            published_url = COALESCE(excluded.published_url, bl_submissions.published_url),
            google_indexed = MAX(excluded.google_indexed, bl_submissions.google_indexed),
-           indexed_at = CASE WHEN excluded.google_indexed = 1 AND bl_submissions.indexed_at IS NULL THEN datetime('now') ELSE bl_submissions.indexed_at END,
+           indexed_at = COALESCE(bl_submissions.indexed_at, excluded.indexed_at),
            account_note = COALESCE(excluded.account_note, bl_submissions.account_note),
            notes = COALESCE(excluded.notes, bl_submissions.notes),
            submitted_at = COALESCE(bl_submissions.submitted_at, excluded.submitted_at),
@@ -1499,7 +1514,7 @@ backlinksRoutes.post("/api/log", async (c) => {
         it.anchor_text?.trim() || null,
         it.published_url?.trim() || null,
         googleIndexed,
-        googleIndexed,
+        indexedAt,
         it.account_note?.trim() || null,
         it.notes?.trim() || null,
         submittedAt,
@@ -1666,6 +1681,131 @@ backlinksRoutes.get("/api/resources", async (c) => {
   ).results || [];
 
   return c.json({ ok: true, count: rows.length, items: rows });
+});
+
+/* Full audit snapshot for local scripts/audit-and-grade.mjs */
+backlinksRoutes.get("/api/audit-data", async (c) => {
+  const db = c.env.DB;
+  const projects = (await db.prepare(`SELECT id, host, display_name, metrics_site_id FROM bl_projects ORDER BY id ASC`).all<BlProjectRow>()).results || [];
+  const resources = (
+    await db
+      .prepare(
+        `SELECT id, root_domain, name, submit_url, resource_type, content_carrier, language,
+                pricing, auth_type, monthly_traffic, dr, grade, is_seed, brings_traffic,
+                requires_badge, practice_status, measured_rel, measured_at, avg_index_days,
+                skip_reason, findings, created_at, updated_at
+         FROM bl_resources
+         ORDER BY id DESC LIMIT 1000`,
+      )
+      .all<BlResourceRow>()
+  ).results || [];
+  const submissions = (
+    await db
+      .prepare(
+        `SELECT s.*, p.host AS project_host, p.display_name AS project_name,
+                r.root_domain, r.grade, r.is_seed, r.brings_traffic, r.monthly_traffic, r.dr
+         FROM bl_submissions s
+         JOIN bl_projects p ON p.id = s.project_id
+         JOIN bl_resources r ON r.id = s.resource_id
+         ORDER BY s.updated_at DESC LIMIT 1000`,
+      )
+      .all<BlSubmissionRow>()
+  ).results || [];
+
+  return c.json({ ok: true, projects, resources, submissions });
+});
+
+/* Apply batch audit & grading updates from scripts/audit-and-grade.mjs */
+backlinksRoutes.post("/api/audit-apply", async (c) => {
+  const db = c.env.DB;
+  const payload = await c.req.json<{
+    submissions?: Array<{
+      id: number;
+      resource_id: number;
+      status?: SubmissionStatus;
+      http_status?: number | null;
+      link_found?: number | null;
+      measured_rel?: string | null;
+      has_utm_or_ref?: number;
+      google_indexed?: number;
+      indexed_at?: string | null;
+    }>;
+    resources?: Array<{
+      id: number;
+      grade?: ResourceGrade;
+      is_seed?: number;
+      practice_status?: string;
+      skip_reason?: string | null;
+      monthly_traffic?: number | null;
+      findings?: string | null;
+    }>;
+  }>();
+
+  const touchedResourceIds = new Set<number>();
+  let updatedSubs = 0;
+  let updatedRes = 0;
+
+  for (const s of payload.submissions || []) {
+    await db
+      .prepare(
+        `UPDATE bl_submissions
+         SET status = COALESCE(?, status),
+             http_status = COALESCE(?, http_status),
+             link_found = COALESCE(?, link_found),
+             measured_rel = COALESCE(?, measured_rel),
+             has_utm_or_ref = COALESCE(?, has_utm_or_ref),
+             google_indexed = COALESCE(?, google_indexed),
+             indexed_at = COALESCE(indexed_at, ?),
+             last_checked_at = datetime('now'),
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(
+        s.status ?? null,
+        s.http_status ?? null,
+        s.link_found ?? null,
+        s.measured_rel ?? null,
+        s.has_utm_or_ref ?? null,
+        s.google_indexed ?? null,
+        s.indexed_at ?? null,
+        s.id,
+      )
+      .run();
+    touchedResourceIds.add(s.resource_id);
+    updatedSubs++;
+  }
+
+  for (const r of payload.resources || []) {
+    await db
+      .prepare(
+        `UPDATE bl_resources
+         SET grade = COALESCE(?, grade),
+             is_seed = COALESCE(?, is_seed),
+             practice_status = COALESCE(?, practice_status),
+             skip_reason = COALESCE(?, skip_reason),
+             monthly_traffic = COALESCE(?, monthly_traffic),
+             findings = COALESCE(?, findings),
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(
+        r.grade ?? null,
+        r.is_seed ?? null,
+        r.practice_status ?? null,
+        r.skip_reason ?? null,
+        r.monthly_traffic ?? null,
+        r.findings ?? null,
+        r.id,
+      )
+      .run();
+    updatedRes++;
+  }
+
+  for (const rid of touchedResourceIds) {
+    await syncResourceRollup(db, rid);
+  }
+
+  return c.json({ ok: true, updatedSubs, updatedRes, rolledUpResources: touchedResourceIds.size });
 });
 
 /* Batch verify up to 10 live submissions in one click (safe within CF Worker subrequest limits) */
@@ -2067,7 +2207,8 @@ backlinksRoutes.get("/reviews", async (c) => {
                     .map(
                       (s) => `<tr>
                         <td>
-                          <div><strong>${escapeHtml(s.project_name || "")}</strong> · <a href="/backlinks/resources/${s.resource_id}">${escapeHtml(s.root_domain || "")}</a></div>
+                          <div><strong>${escapeHtml(s.project_name || "")}</strong> · <a href="/backlinks/resources/${s.resource_id}">${escapeHtml(s.root_domain || "")}</a> <span class="chip">已提交 ${diffDaysBetween(s.submitted_at || s.created_at, new Date().toISOString()) ?? 0}天</span></div>
+                          <div class="muted" style="font-size:11px">提交时间：${escapeHtml(toShanghai(s.submitted_at || s.created_at))}</div>
                           ${s.published_url ? `<div class="url"><a href="${escapeHtml(s.published_url)}" target="_blank" rel="noopener">${escapeHtml(s.published_url)}</a></div>` : ""}
                         </td>
                         <td>

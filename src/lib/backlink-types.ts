@@ -171,6 +171,7 @@ export interface BlResourceRow {
   practice_status: PracticeStatus;
   measured_rel: string | null;
   measured_at: string | null;
+  avg_index_days: number | null;
   used_sites_json: string | null;
   skip_reason: string | null;
   findings: string | null;
